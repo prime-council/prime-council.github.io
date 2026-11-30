@@ -3,8 +3,8 @@ if (dtEl) {
   dtEl.textContent=new Date().toLocaleDateString('pt-BR',{day:'2-digit',month:'long',year:'numeric'});
 }
 
-const GAS_URL='https://script.google.com/macros/s/AKfycbytpWSOK6gPYzw8fDB6tnd08GMkzkqYR3FVkJxUs0wgCUpZGT0nwoDhGaYLA2I3Oic/exec';
-const FRONTEND_TOKEN='prime2026-f7c9a3d41e8b4c2fa6d9b0e73a2c8f51';
+const PRIME_DIAGNOSTICS_URL = 'https://ia-flow-gateway.analderneto.workers.dev/public/prime-diagnostics';
+const ID_DIAGNOSTICO_PRIME = /^IRFE-[0-9a-f]{32}$/;
 
 let ultimoIrfeSalvo = {
   id_irfe: null,
@@ -12,9 +12,49 @@ let ultimoIrfeSalvo = {
   pdfRegistrado: false
 };
 let pdfGeradoPendente = false;
-let pdfRegistroEmAndamento = false;
 const DIAGNOSIS_FLOW_STANDARD_VERSION = '1.0';
 const DIAGNOSIS_LOADING_DURATION_MS = 4000;
+
+const idsDiagnosticoPrime = new Map();
+const PRIME_REQUEST_TIMEOUT_MS = 15000;
+
+async function enviarAoGatewayPrime(payload){
+  const controller = new AbortController();
+  const timeout = setTimeout(() => controller.abort(), PRIME_REQUEST_TIMEOUT_MS);
+  try {
+    const response = await fetch(PRIME_DIAGNOSTICS_URL, {
+      method: 'POST',
+      headers: { 'Content-Type': 'text/plain;charset=utf-8' },
+      signal: controller.signal,
+      body: JSON.stringify(payload)
+    });
+    return response.ok ? await response.json() : null;
+  } catch {
+    return null;
+  } finally {
+    clearTimeout(timeout);
+  }
+}
+
+async function enviarDiagnosticoPrime(payload){
+  const assinatura = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(JSON.stringify(payload)));
+  const chave = 'prime-diagnostico-pendente:' + Array.from(new Uint8Array(assinatura), byte => byte.toString(16).padStart(2, '0')).join('');
+  let diagnosticoId = idsDiagnosticoPrime.get(chave);
+  if(!diagnosticoId){
+    // A mesma submissão pode ser retomada após recarregar esta aba.
+    try { diagnosticoId = sessionStorage.getItem(chave); } catch {}
+    if(!ID_DIAGNOSTICO_PRIME.test(diagnosticoId || '')){
+      diagnosticoId = 'IRFE-' + crypto.randomUUID().replace(/-/g, '');
+    }
+    idsDiagnosticoPrime.set(chave, diagnosticoId);
+  }
+  try { sessionStorage.setItem(chave, diagnosticoId); } catch {}
+  const resposta = await enviarAoGatewayPrime({ ...payload, diagnosticoId });
+  if(resposta?.success !== true || resposta.id !== diagnosticoId) return null;
+  try { sessionStorage.removeItem(chave); } catch {}
+  return resposta;
+}
+
 let ultimoResultadoIrfe = null;
 
 function calcRcc(cc){
@@ -431,6 +471,7 @@ function setDiagnosisLoading(active){
 }
 
 function voltarRevisarRespostas(){
+  if(sending) return;
   const app=document.getElementById('diagnostic-app');
   const questionnaire=document.getElementById('questionnaire');
   const results=document.getElementById('results');
@@ -489,6 +530,7 @@ function renderizarResultadoIrfeConfirmado(resultado){
 }
 
 async function calcular(){
+  if(sending) return;
   // ── Captura — Identificação da Empresa ────────────────────────
   let empresa     = (document.getElementById('empresa')     ? document.getElementById('empresa').value.trim()     : '');
   let funcionarios= (document.getElementById('funcionarios')? document.getElementById('funcionarios').value        : '');
@@ -586,7 +628,7 @@ async function calcular(){
   let cc=pmr-pmp;
 
   // 6. Bloqueio de envio duplicado
-  if(sending) return; sending = true;
+  sending = true;
   setIrfeSubmitBusy(true);
   limparEstadoConfirmadoIrfe();
   setDiagnosisLoading(true);
@@ -655,9 +697,8 @@ async function calcular(){
     recomendacaoCor: cl.ctaBg
   };
 
-  // ── Envio ao backend GAS ───────────────────────────────────────
+  // ── Envio ao Gateway PRIME ────────────────────────────────────
   const payload = {
-    _token: FRONTEND_TOKEN,
     website: honeypot,
     source: "irfe",
     tipo: 'irfe',
@@ -693,14 +734,7 @@ async function calcular(){
     aceite_lgpd: true
   };
 
-  const salvamentoPromise = GAS_URL
-    ? fetch(GAS_URL, {
-        method: 'POST',
-        body: JSON.stringify(payload)
-      })
-      .then(r => r.json())
-      .catch(err => ({ success: false, error: err }))
-    : Promise.resolve({ success: false });
+  const salvamentoPromise = enviarDiagnosticoPrime(payload).catch(() => null);
 
   const loadingPromise = new Promise(resolve =>
     setTimeout(resolve, DIAGNOSIS_LOADING_DURATION_MS)
@@ -713,7 +747,7 @@ async function calcular(){
 
   if(res?.success === true){
     ultimoResultadoIrfe = resultadoIrfe;
-    ultimoIrfeSalvo.id_irfe = res.id || null;
+    ultimoIrfeSalvo.id_irfe = res.id;
     ultimoIrfeSalvo.email = email || null;
     ultimoIrfeSalvo.pdfRegistrado = false;
     console.log('IRFE registrado no backend.');
@@ -901,34 +935,28 @@ function gerarPdfDiagnostico(){
   },500);
 }
 
-function registrarPdfGerado(){
-  if(!GAS_URL || !ultimoIrfeSalvo.id_irfe || ultimoIrfeSalvo.pdfRegistrado || pdfRegistroEmAndamento) return;
-  pdfRegistroEmAndamento = true;
+async function registrarPdfGerado(){
+  const salvo = ultimoIrfeSalvo;
+  if(!salvo?.id_irfe || salvo.pdfRegistrado || salvo.pdfRegistroEmAndamento) return;
+  salvo.pdfRegistroEmAndamento = true;
 
-  fetch(GAS_URL, {
-    method: 'POST',
-    body: JSON.stringify({
-      _token: FRONTEND_TOKEN,
-      source: "irfe_pdf",
-      id_irfe: ultimoIrfeSalvo.id_irfe,
-      email: ultimoIrfeSalvo.email,
+  try {
+    const resposta = await enviarAoGatewayPrime({
+      source: 'irfe_pdf',
+      id_irfe: salvo.id_irfe,
+      email: salvo.email,
       pdf_gerado: true
-    })
-  })
-  .then(r => r.json())
-  .then(res => {
-    if(res.success){
-      ultimoIrfeSalvo.pdfRegistrado = true;
-      pdfGeradoPendente = false;
+    });
+    if(resposta?.success === true){
+      salvo.pdfRegistrado = true;
+      if(ultimoIrfeSalvo === salvo) pdfGeradoPendente = false;
       console.log('PDF registrado no backend.');
     } else {
-      console.warn('Falha ao registrar PDF no backend.', res);
+      console.warn('Falha ao registrar PDF no backend.');
     }
-  })
-  .catch(err => console.warn('Falha ao registrar PDF no backend.', err))
-  .finally(() => {
-    pdfRegistroEmAndamento = false;
-  });
+  } finally {
+    salvo.pdfRegistroEmAndamento = false;
+  }
 }
 
 // ── Limpar estado de erro ao corrigir campo ────────────────────
