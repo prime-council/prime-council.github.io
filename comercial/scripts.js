@@ -3,8 +3,8 @@ if (dtEl) {
   dtEl.textContent=new Date().toLocaleDateString('pt-BR',{day:'2-digit',month:'long',year:'numeric'});
 }
 
-const GAS_URL='https://script.google.com/macros/s/AKfycbytpWSOK6gPYzw8fDB6tnd08GMkzkqYR3FVkJxUs0wgCUpZGT0nwoDhGaYLA2I3Oic/exec';
-const FRONTEND_TOKEN='prime2026-f7c9a3d41e8b4c2fa6d9b0e73a2c8f51';
+const PRIME_DIAGNOSTICS_URL = 'https://ia-flow-gateway.analderneto.workers.dev/public/prime-diagnostics';
+const ID_DIAGNOSTICO_PRIME = /^COMERCIAL-[0-9a-f]{32}$/;
 
 
 let ultimoPayloadComercial = null;
@@ -12,9 +12,49 @@ let ultimoResultadoComercial = null;
 let ultimoComercialSalvo = null;
 let envioComercialEmAndamento = false;
 let pdfComercialGeradoPendente = false;
-let pdfComercialRegistroEmAndamento = false;
 const DIAGNOSIS_FLOW_STANDARD_VERSION = '1.0';
 const DIAGNOSIS_LOADING_DURATION_MS = 4000;
+
+const idsDiagnosticoPrime = new Map();
+const PRIME_REQUEST_TIMEOUT_MS = 15000;
+
+async function enviarAoGatewayPrime(payload){
+  const controller = new AbortController();
+  const timeout = setTimeout(() => controller.abort(), PRIME_REQUEST_TIMEOUT_MS);
+  try {
+    const response = await fetch(PRIME_DIAGNOSTICS_URL, {
+      method: 'POST',
+      headers: { 'Content-Type': 'text/plain;charset=utf-8' },
+      signal: controller.signal,
+      body: JSON.stringify(payload)
+    });
+    return response.ok ? await response.json() : null;
+  } catch {
+    return null;
+  } finally {
+    clearTimeout(timeout);
+  }
+}
+
+async function enviarDiagnosticoPrime(payload){
+  const assinatura = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(JSON.stringify(payload)));
+  const chave = 'prime-diagnostico-pendente:' + Array.from(new Uint8Array(assinatura), byte => byte.toString(16).padStart(2, '0')).join('');
+  let diagnosticoId = idsDiagnosticoPrime.get(chave);
+  if(!diagnosticoId){
+    // A mesma submissão pode ser retomada após recarregar esta aba.
+    try { diagnosticoId = sessionStorage.getItem(chave); } catch {}
+    if(!ID_DIAGNOSTICO_PRIME.test(diagnosticoId || '')){
+      diagnosticoId = 'COMERCIAL-' + crypto.randomUUID().replace(/-/g, '');
+    }
+    idsDiagnosticoPrime.set(chave, diagnosticoId);
+  }
+  try { sessionStorage.setItem(chave, diagnosticoId); } catch {}
+  const resposta = await enviarAoGatewayPrime({ ...payload, diagnosticoId });
+  if(resposta?.success !== true || resposta.id !== diagnosticoId) return null;
+  try { sessionStorage.removeItem(chave); } catch {}
+  return resposta;
+}
+
 
 function calcRcc(cc){
   if(cc<=-30)return 0;
@@ -424,6 +464,7 @@ function setDiagnosisLoading(active){
 }
 
 function voltarRevisarRespostas(){
+  if(envioComercialEmAndamento) return;
   const app=document.getElementById('diagnostic-app');
   const questionnaire=document.getElementById('questionnaire');
   const results=document.getElementById('results');
@@ -432,7 +473,6 @@ function voltarRevisarRespostas(){
   setDiagnosisLoading(false);
   ultimoComercialSalvo=null;
   pdfComercialGeradoPendente=false;
-  pdfComercialRegistroEmAndamento=false;
   desativarPdfComercial();
   if(app) app.setAttribute('data-view','questionnaire');
   if(questionnaire) questionnaire.style.display='';
@@ -505,7 +545,6 @@ async function coletarPayloadComercialR1(){
   if(honeypot) return;
   const funcionarios = document.getElementById('funcionarios') ? document.getElementById('funcionarios').value : '';
   const payload = {
-    _token: FRONTEND_TOKEN,
     website: honeypot,
     source: 'comercial', tipo: 'comercial', origem: 'prime-comercial', versao: 'r1-questionario', asset: 'prime',
     setor: document.getElementById('setor') ? document.getElementById('setor').value : '',
@@ -540,15 +579,7 @@ async function coletarPayloadComercialR1(){
     limparEstadoConfirmadoComercial();
     setDiagnosisLoading(true);
 
-    const salvamentoPromise = fetch(GAS_URL, {
-      method: 'POST',
-      headers: {
-        'Content-Type': 'text/plain;charset=utf-8'
-      },
-      body: JSON.stringify(payload)
-    })
-    .then(response => response.json())
-    .catch(error => ({ success: false, error }));
+    const salvamentoPromise = enviarDiagnosticoPrime(payload);
 
     const loadingPromise = new Promise(resolve =>
       setTimeout(resolve, DIAGNOSIS_LOADING_DURATION_MS)
@@ -565,7 +596,7 @@ async function coletarPayloadComercialR1(){
       ultimoPayloadComercial = payload;
       ultimoResultadoComercial = resultadoComercial;
       ultimoComercialSalvo = {
-        id_comercial: resposta.id || null,
+        id_comercial: resposta.id,
         email: payload.email,
         pdfRegistrado: false
       };
@@ -1274,38 +1305,29 @@ function gerarPdfDiagnosticoComercial(){
   return true;
 }
 
-function registrarPdfComercialGerado(){
-  if(!GAS_URL || !ultimoComercialSalvo || !ultimoComercialSalvo.id_comercial || ultimoComercialSalvo.pdfRegistrado || pdfComercialRegistroEmAndamento) return;
-  pdfComercialRegistroEmAndamento = true;
+async function registrarPdfComercialGerado(){
+  const salvo = ultimoComercialSalvo;
+  if(!salvo?.id_comercial || salvo.pdfRegistrado || salvo.pdfRegistroEmAndamento) return;
+  salvo.pdfRegistroEmAndamento = true;
 
-  fetch(GAS_URL, {
-    method: 'POST',
-    headers: {
-      'Content-Type': 'text/plain;charset=utf-8'
-    },
-    body: JSON.stringify({
-      _token: FRONTEND_TOKEN,
+  try {
+    const resposta = await enviarAoGatewayPrime({
       website: '',
       source: 'comercial_pdf',
-      id_comercial: ultimoComercialSalvo.id_comercial,
-      email: ultimoComercialSalvo.email,
+      id_comercial: salvo.id_comercial,
+      email: salvo.email,
       pdf_gerado: true
-    })
-  })
-  .then(r => r.json())
-  .then(res => {
-    if(res.success){
-      ultimoComercialSalvo.pdfRegistrado = true;
-      pdfComercialGeradoPendente = false;
+    });
+    if(resposta?.success === true){
+      salvo.pdfRegistrado = true;
+      if(ultimoComercialSalvo === salvo) pdfComercialGeradoPendente = false;
       console.log('PDF comercial registrado no backend.');
     } else {
-      console.warn('Falha ao registrar PDF comercial no backend.', res);
+      console.warn('Falha ao registrar PDF comercial no backend.');
     }
-  })
-  .catch(err => console.warn('Falha ao registrar PDF comercial no backend.', err))
-  .finally(() => {
-    pdfComercialRegistroEmAndamento = false;
-  });
+  } finally {
+    salvo.pdfRegistroEmAndamento = false;
+  }
 }
 
 // ── Limpar estado de erro ao corrigir campo ────────────────────
